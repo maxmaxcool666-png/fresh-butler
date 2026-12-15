@@ -1,5 +1,6 @@
 import os
 import re
+import json
 import time
 import glob
 import random
@@ -938,10 +939,11 @@ def stream_answer(question, past_history, fridge_items=None, use_rag=True, k=8, 
 
 
 # ==============================================================================
-# 5. Gradio 互動介面與視覺樣式
+# 5. Gradio 互動介面、自動存檔與每日倒數引擎
 # ==============================================================================
 os.makedirs("assets", exist_ok=True)
 TW_TZ = timezone(timedelta(hours=8))
+FRIDGE_DB_PATH = "fridge_storage.json"
 
 
 def get_tw_today():
@@ -969,8 +971,8 @@ open("assets/bot.svg", "w", encoding="utf-8").write(BOT_SVG)
 open("assets/user.svg", "w", encoding="utf-8").write(USER_SVG)
 
 BRAND = "鮮食管家・AI 零剩食廚房"
-TAGLINE = "登錄即期食材，優先消耗不浪費"
-GREETING = "嗨！我是你的《鮮食管家》🥬\n\n請在上方登錄冰箱食材與效期，或直接在下方問我料理點子！"
+TAGLINE = "自動儲存庫存、每日倒數優先消耗"
+GREETING = "嗨！我是你的《鮮食管家》🥬\n\n請在上方登錄冰箱食材與效期（會自動儲存並每日倒數），或直接在下方問我料理點子！"
 POPULAR_QUESTIONS = [
     "我有明天到期的青江菜和雞胸肉", "牛奶快過期了可以做什麼料理？",
     "宿舍只有電鍋和快煮鍋能煮什麼？", "高麗菜和雞蛋有什麼快速料理？",
@@ -1097,6 +1099,119 @@ def validate_food_ingredient(name):
     return True, None
 
 
+# ==============================================================================
+# 6. 冰箱永久儲存（JSON）與每日自動倒數／模擬隔天引擎
+# ==============================================================================
+def compute_expiry_date_str(name, mode, expiry_dd_val, purchase_date_val, day_offset=0):
+    """計算食材的具體預計到期日（YYYY-MM-DD），支援手動選取與購入日推算"""
+    sim_today = get_tw_today() + timedelta(days=day_offset)
+
+    if mode == "手動選取效期":
+        days_map = {
+            "剩 1 天（明天到期）": 1,
+            "剩 2 天（後天到期）": 2,
+            "剩 3～5 天": 4,
+            "常備食材": 14,
+        }
+        add_days = days_map.get(expiry_dd_val, 2)
+        exp_date = sim_today + timedelta(days=add_days)
+        return exp_date.strftime("%Y-%m-%d"), sim_today.strftime("%Y-%m-%d"), None
+
+    try:
+        p_date = datetime.strptime((purchase_date_val or "").strip(), "%Y-%m-%d").date()
+    except ValueError:
+        return None, None, "⚠️ **日期格式錯誤，請輸入 YYYY-MM-DD（例如 2026-12-15）**"
+
+    if (sim_today - p_date).days < 0:
+        return None, None, "⚠️ **購入日期不能晚於目前基準日期喔！**"
+
+    shelf_days = 4
+    for key, days in SHELF_LIFE_DAYS.items():
+        if key in name:
+            shelf_days = days
+            break
+
+    exp_date = p_date + timedelta(days=shelf_days)
+    return exp_date.strftime("%Y-%m-%d"), p_date.strftime("%Y-%m-%d"), None
+
+
+def format_countdown_label(rec, day_offset=0):
+    """根據預計到期日與目前基準日（含模擬快轉天數）動態計算剩餘天數標籤"""
+    sim_today = get_tw_today() + timedelta(days=day_offset)
+    exp_str = rec.get("expiry_date")
+    if not exp_str:
+        exp_str = (sim_today + timedelta(days=2)).strftime("%Y-%m-%d")
+        rec["expiry_date"] = exp_str
+
+    exp_date = datetime.strptime(exp_str, "%Y-%m-%d").date()
+    rem_days = (exp_date - sim_today).days
+    exp_md = exp_date.strftime("%m/%d")
+
+    if rec.get("mode") == "輸入購入日期推算" and rec.get("purchase_date"):
+        try:
+            p_md = datetime.strptime(rec["purchase_date"], "%Y-%m-%d").strftime("%m/%d")
+            date_note = f"｜{p_md}購入"
+        except Exception:
+            date_note = f"｜{exp_md}到期"
+    else:
+        date_note = f"｜{exp_md}到期"
+
+    if rem_days < 0:
+        return f"🚨 已過期 {abs(rem_days)} 天{date_note}"
+    elif rem_days == 0:
+        return f"今日到期！（倒數 0 天{date_note}）"
+    elif rem_days == 1:
+        return f"剩 1 天（明天到期{date_note}）"
+    elif rem_days == 2:
+        return f"剩 2 天（後天到期{date_note}）"
+    elif rem_days <= 5:
+        return f"剩 {rem_days} 天（倒數 {rem_days} 天{date_note}）"
+    else:
+        return f"常備／約剩 {rem_days} 天{date_note}"
+
+
+def refresh_items_countdown(items, day_offset=0):
+    """重新計算所有食材在 day_offset 下的倒數顯示文字"""
+    refreshed = []
+    for item in (items or []):
+        rec = dict(item) if isinstance(item, dict) else {
+            "name": str(item).split("（")[0],
+            "mode": "手動選取效期",
+            "expiry_dd": "剩 2 天（後天到期）",
+            "purchase_date": get_tw_today().strftime("%Y-%m-%d"),
+            "expiry_date": (get_tw_today() + timedelta(days=2)).strftime("%Y-%m-%d"),
+        }
+        lbl = format_countdown_label(rec, day_offset)
+        rec["expiry_label"] = lbl
+        rec["display"] = f"{rec['name']}（{lbl}）"
+        refreshed.append(rec)
+    return refreshed
+
+
+def save_fridge_db(items):
+    """將冰箱食材清單寫入本地 JSON 檔案實現持久化保存"""
+    try:
+        with open(FRIDGE_DB_PATH, "w", encoding="utf-8") as f:
+            json.dump({"items": items}, f, ensure_ascii=False, indent=2)
+    except Exception as e:
+        print("儲存冰箱存檔失敗：", e)
+
+
+def load_fridge_db(day_offset=0):
+    """從本地 JSON 檔案讀取已儲存的冰箱食材並自動更新今日倒數"""
+    if os.path.exists(FRIDGE_DB_PATH):
+        try:
+            with open(FRIDGE_DB_PATH, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                raw_items = data.get("items", [])
+                refreshed = refresh_items_countdown(raw_items, day_offset)
+                refreshed.sort(key=lambda r: r.get("expiry_date", "9999-12-31"))
+                return refreshed
+        except Exception as e:
+            print("讀取冰箱存檔失敗：", e)
+    return []
+
+
 PAPER, CARD, LINE, INK, MUTED = "#F5F2EB", "#FFFFFF", "#E2DDD2", "#2A2B27", "#848177"
 SAGE, SAGE_SOFT, SAGE_DARK = "#5A7856", "#E5EFE1", "#445E41"
 CLAY, CLAY_SOFT = "#C97253", "#F8E7DF"
@@ -1150,12 +1265,28 @@ CSS = f"""
 #brand .tagline {{ margin-top: 2px; font-size: 12px; color: #5C6E58; font-weight: 500; }}
 #newchat {{ border-radius: 999px !important; background: rgba(255,255,255,.85) !important; border: 1px solid #C5D6C0 !important;
             color: {SAGE_DARK} !important; font-size: 12px !important; font-weight: 500 !important; padding: 6px 13px !important;
-            white-space: nowrap !important; width: auto !important; flex: none !important; transition: all .15s ease; }}
+            white-space: nowrap !important; min-width: auto !important; width: auto !important; flex: none !important; transition: all .15s ease; }}
 #newchat:hover {{ background: #FFFFFF !important; border-color: {SAGE} !important; }}
 
 #fridge-box {{ background: #FAF8F2 !important; padding: 14px 18px !important; border-bottom: 1px solid {LINE} !important; gap: 10px !important; }}
 
-#mode-radio {{ background: transparent !important; border: none !important; padding: 0 !important; margin: 0 !important; }}
+/* 頂部控制列：效期模式切換 + 模擬隔天按鈕（取消預設 min-width 避免超出視窗） */
+#fridge-top-bar {{ display: flex !important; flex-wrap: wrap !important; align-items: flex-end !important; justify-content: space-between !important; gap: 8px !important; margin: 0 !important; }}
+#sim-controls {{ display: flex !important; flex-wrap: wrap !important; align-items: center !important; justify-content: flex-end !important; gap: 6px !important; flex: 0 0 auto !important; width: auto !important; min-width: 0 !important; }}
+#sim-day-btn {{ border-radius: 999px !important; background: #FFF8EB !important; border: 1px solid #E5C896 !important;
+                color: #8A5A19 !important; font-size: 12px !important; font-weight: 600 !important;
+                padding: 5px 12px !important; white-space: nowrap !important; min-width: auto !important; width: auto !important; flex: 0 0 auto !important; }}
+#sim-day-btn:hover {{ background: #FDEFD6 !important; }}
+#reset-day-btn {{ border-radius: 999px !important; background: #FFFFFF !important; border: 1px solid #D8D2C5 !important;
+                  color: #69665E !important; font-size: 12px !important; font-weight: 500 !important; padding: 5px 11px !important;
+                  white-space: nowrap !important; min-width: auto !important; width: auto !important; flex: 0 0 auto !important; }}
+#reset-day-btn:hover {{ background: #F0ECE3 !important; color: {INK} !important; }}
+
+#sim-banner {{ background: #FFF6E5 !important; border: 1px solid #F0D4A0 !important; border-radius: 10px !important;
+               padding: 6px 11px !important; margin: 0 !important; }}
+#sim-banner p {{ font-size: 12px !important; color: #8A5314 !important; margin: 0 !important; }}
+
+#mode-radio {{ background: transparent !important; border: none !important; padding: 0 !important; margin: 0 !important; flex: 1 1 auto !important; min-width: 0 !important; }}
 #mode-radio > label, #mode-radio .block-title {{ font-size: 12px !important; color: #646A60 !important; font-weight: 600 !important; margin-bottom: 5px !important; }}
 #mode-radio .wrap {{ display: flex !important; flex-wrap: wrap !important; gap: 8px !important; }}
 #mode-radio .wrap label {{ border-radius: 999px !important; border: 1px solid #CBD9C6 !important; background: #FFFFFF !important;
@@ -1238,6 +1369,8 @@ footer {{ display: none !important; }}
   #brand .tagline {{ font-size: 11px !important; white-space: nowrap !important; overflow: hidden !important; text-overflow: ellipsis !important; }}
   #newchat {{ min-width: auto !important; width: auto !important; padding: 5px 10px !important; font-size: 11.5px !important; }}
   #fridge-box {{ padding: 12px 12px !important; gap: 8px !important; }}
+  #fridge-top-bar {{ flex-direction: column !important; align-items: stretch !important; }}
+  #sim-controls {{ justify-content: flex-start !important; width: 100% !important; }}
   #mode-radio .wrap {{ gap: 6px !important; }}
   #mode-radio .wrap label {{ padding: 5px 11px !important; font-size: 12px !important; }}
   #fridge-list {{ padding: 8px 10px !important; }}
@@ -1307,9 +1440,9 @@ def fridge_to_strings(items):
     return [item_display_str(x) for x in (items or [])]
 
 
-def render_fridge(items, editing_idx=None):
+def render_fridge(items, editing_idx=None, saved_hint=False):
     if not items:
-        return "🧊 **目前冰箱清單**：尚未登錄（輸入食材與效期後按「➕ 加入清單」）"
+        return "🧊 **目前冰箱清單**：尚未登錄（輸入食材與效期後按「➕ 加入清單」，會自動存檔並倒數）"
     badges = []
     for idx, x in enumerate(items):
         disp = item_display_str(x)
@@ -1319,7 +1452,8 @@ def render_fridge(items, editing_idx=None):
             cls += " editing"
             disp = f"✏️ {disp}"
         badges.append(f"<span class='{cls}'>{disp}</span>")
-    return f"🧊 **目前冰箱清單**：{''.join(badges)}"
+    tail = " 💾" if saved_hint else ""
+    return f"🧊 **目前冰箱清單**{tail}：{''.join(badges)}"
 
 
 def sync_manage_ui(items, editing_idx=None, preferred_idx=None):
@@ -1343,54 +1477,22 @@ def sync_manage_ui(items, editing_idx=None, preferred_idx=None):
     )
 
 
-def calc_expiry_from_purchase(name, purchase_date_str):
-    try:
-        p_date = datetime.strptime(purchase_date_str.strip(), "%Y-%m-%d").date()
-    except ValueError:
-        return None, "⚠️ **日期格式錯誤，請輸入 YYYY-MM-DD（例如 2026-12-01）**"
-
-    today = get_tw_today()
-    days_passed = (today - p_date).days
-    if days_passed < 0:
-        return None, "⚠️ **購入日期不能晚於今天喔！**"
-
-    shelf_days = 4
-    for key, days in SHELF_LIFE_DAYS.items():
-        if key in name:
-            shelf_days = days
-            break
-
-    rem_days = shelf_days - days_passed
-    if rem_days <= 0:
-        return f"已過期或今日到期（{p_date.strftime('%m/%d')}購入）", None
-    elif rem_days == 1:
-        return f"剩 1 天（明天到期｜{p_date.strftime('%m/%d')}購入）", None
-    elif rem_days == 2:
-        return f"剩 2 天（後天到期｜{p_date.strftime('%m/%d')}購入）", None
-    elif rem_days <= 5:
-        return f"剩 {rem_days} 天（{p_date.strftime('%m/%d')}購入）", None
-    else:
-        return f"常備／約剩 {rem_days} 天（{p_date.strftime('%m/%d')}購入）", None
-
-
-def resolve_expiry(name, mode, expiry_dd_val, purchase_date_val):
-    if mode == "手動選取效期":
-        return expiry_dd_val, None
-    return calc_expiry_from_purchase(name, purchase_date_val)
-
-
-def make_fridge_record(name, mode, expiry_dd_val, purchase_date_val, expiry_label):
-    return {
+def make_fridge_record(name, mode, expiry_dd_val, purchase_date_val, exp_date_str, day_offset=0):
+    rec = {
         "name": name,
         "mode": mode,
         "expiry_dd": expiry_dd_val,
-        "purchase_date": (purchase_date_val or get_tw_today().strftime("%Y-%m-%d")).strip(),
-        "expiry_label": expiry_label,
-        "display": f"{name}（{expiry_label}）",
+        "purchase_date": purchase_date_val,
+        "expiry_date": exp_date_str,
     }
+    lbl = format_countdown_label(rec, day_offset)
+    rec["expiry_label"] = lbl
+    rec["display"] = f"{name}（{lbl}）"
+    return rec
 
 
-def add_or_save_fridge_item(items, edit_idx, name, mode, expiry_dd_val, purchase_date_val):
+def add_or_save_fridge_item(items, edit_idx, day_offset, name, mode, expiry_dd_val, purchase_date_val):
+    """新增食材，或若正處於「修改模式」則直接覆蓋更新原食材，並自動儲存至 JSON"""
     name = (name or "").strip()
     if not name:
         m_row, sel, add_u, clr_u = sync_manage_ui(items, edit_idx)
@@ -1401,31 +1503,33 @@ def add_or_save_fridge_item(items, edit_idx, name, mode, expiry_dd_val, purchase
         m_row, sel, add_u, clr_u = sync_manage_ui(items, edit_idx)
         return items, edit_idx, name, f"{food_err}{render_fridge(items, edit_idx)}", m_row, sel, add_u, clr_u
 
-    expiry_label, err = resolve_expiry(name, mode, expiry_dd_val, purchase_date_val)
+    exp_date_str, p_date_str, err = compute_expiry_date_str(name, mode, expiry_dd_val, purchase_date_val, day_offset)
     if err:
         m_row, sel, add_u, clr_u = sync_manage_ui(items, edit_idx)
         return items, edit_idx, name, f"{err}<br>{render_fridge(items, edit_idx)}", m_row, sel, add_u, clr_u
 
-    record = make_fridge_record(name, mode, expiry_dd_val, purchase_date_val, expiry_label)
+    record = make_fridge_record(name, mode, expiry_dd_val, p_date_str, exp_date_str, day_offset)
     new_items = list(items)
     if edit_idx is not None and 0 <= edit_idx < len(new_items):
         new_items[edit_idx] = record
-        pref_idx = edit_idx
     else:
         new_items.append(record)
-        pref_idx = len(new_items) - 1
+
+    new_items.sort(key=lambda r: r.get("expiry_date", "9999-12-31"))
+    pref_idx = next((i for i, r in enumerate(new_items) if r is record), len(new_items) - 1)
+    save_fridge_db(new_items)
 
     m_row, sel, add_u, clr_u = sync_manage_ui(new_items, None, preferred_idx=pref_idx)
-    return new_items, None, "", render_fridge(new_items), m_row, sel, add_u, clr_u
+    return new_items, None, "", render_fridge(new_items, saved_hint=True), m_row, sel, add_u, clr_u
 
 
-def start_edit_item(items, selected_idx):
+def start_edit_item(items, selected_idx, day_offset):
     if not items or selected_idx is None or not (0 <= selected_idx < len(items)):
         m_row, sel, add_u, clr_u = sync_manage_ui(items, None)
         return None, gr.update(), gr.update(), gr.update(), gr.update(), render_fridge(items), m_row, sel, add_u, clr_u
 
     target = items[selected_idx]
-    today_str = get_tw_today().strftime("%Y-%m-%d")
+    today_str = (get_tw_today() + timedelta(days=day_offset)).strftime("%Y-%m-%d")
     if isinstance(target, dict):
         name = target.get("name", "")
         mode = target.get("mode", "手動選取效期")
@@ -1456,6 +1560,8 @@ def delete_fridge_item(items, edit_idx, selected_idx):
         return items, edit_idx, gr.update(), render_fridge(items, edit_idx), m_row, sel, add_u, clr_u
 
     new_items = [x for i, x in enumerate(items) if i != selected_idx]
+    save_fridge_db(new_items)
+
     if edit_idx == selected_idx:
         new_edit = None
         name_upd = gr.update(value="")
@@ -1475,11 +1581,43 @@ def clear_or_cancel_fridge(items, edit_idx):
     if edit_idx is not None:
         m_row, sel, add_u, clr_u = sync_manage_ui(items, None, preferred_idx=edit_idx)
         return items, None, "", render_fridge(items), m_row, sel, add_u, clr_u
+    save_fridge_db([])
     m_row, sel, add_u, clr_u = sync_manage_ui([], None)
     return [], None, "", render_fridge([]), m_row, sel, add_u, clr_u
 
 
-def submit_fridge(items, edit_idx, name, mode, expiry_dd_val, purchase_date_val, history):
+def simulate_next_day(items, edit_idx, day_offset):
+    """模擬時間快轉 +1 天，即時重算所有已儲存食材的倒數天數"""
+    new_offset = day_offset + 1
+    sim_date_str = (get_tw_today() + timedelta(days=new_offset)).strftime("%Y-%m-%d")
+    refreshed = refresh_items_countdown(items, new_offset)
+    m_row, sel, add_u, clr_u = sync_manage_ui(refreshed, edit_idx)
+    banner_txt = f"⏩ **模擬時間快轉中**：已前進 **{new_offset} 天**（模擬基準日：`{sim_date_str}`），所有食材倒數已即時更新！"
+    return (
+        refreshed,
+        new_offset,
+        render_fridge(refreshed, edit_idx),
+        m_row, sel, add_u, clr_u,
+        gr.update(value=banner_txt, visible=True),
+        gr.update(visible=True),
+    )
+
+
+def reset_simulated_day(items, edit_idx):
+    """將模擬時間重設回台灣真實今天日期"""
+    refreshed = refresh_items_countdown(items, 0)
+    m_row, sel, add_u, clr_u = sync_manage_ui(refreshed, edit_idx)
+    return (
+        refreshed,
+        0,
+        render_fridge(refreshed, edit_idx),
+        m_row, sel, add_u, clr_u,
+        gr.update(value="", visible=False),
+        gr.update(visible=False),
+    )
+
+
+def submit_fridge(items, edit_idx, day_offset, name, mode, expiry_dd_val, purchase_date_val, history):
     name = (name or "").strip()
     current = list(items)
     if name:
@@ -1487,19 +1625,23 @@ def submit_fridge(items, edit_idx, name, mode, expiry_dd_val, purchase_date_val,
         if not is_food:
             m_row, sel, add_u, clr_u = sync_manage_ui(current, edit_idx)
             return current, edit_idx, name, f"{food_err}{render_fridge(current, edit_idx)}", m_row, sel, add_u, clr_u, history
-        expiry_label, err = resolve_expiry(name, mode, expiry_dd_val, purchase_date_val)
+        exp_date_str, p_date_str, err = compute_expiry_date_str(name, mode, expiry_dd_val, purchase_date_val, day_offset)
         if err:
             m_row, sel, add_u, clr_u = sync_manage_ui(current, edit_idx)
             return current, edit_idx, name, f"{err}<br>{render_fridge(current, edit_idx)}", m_row, sel, add_u, clr_u, history
-        record = make_fridge_record(name, mode, expiry_dd_val, purchase_date_val, expiry_label)
+        record = make_fridge_record(name, mode, expiry_dd_val, p_date_str, exp_date_str, day_offset)
         if edit_idx is not None and 0 <= edit_idx < len(current):
             current[edit_idx] = record
         else:
             current.append(record)
+        current.sort(key=lambda r: r.get("expiry_date", "9999-12-31"))
+        save_fridge_db(current)
+
     if not current:
         m_row, sel, add_u, clr_u = sync_manage_ui(current, None)
         return current, None, "", "⚠️ **請先在上方輸入至少一樣冰箱食材喔！**", m_row, sel, add_u, clr_u, history
 
+    current = refresh_items_countdown(current, day_offset)
     str_items = fridge_to_strings(current)
     prompt = "我現在冰箱裡有以下食材：\n" + "\n".join(f"- {x}" for x in str_items) + "\n請根據效期急迫度，優先幫我推薦能消耗快過期食材的食譜！"
     m_row, sel, add_u, clr_u = sync_manage_ui(current, None)
@@ -1507,7 +1649,7 @@ def submit_fridge(items, edit_idx, name, mode, expiry_dd_val, purchase_date_val,
 
 
 def build_app(answer_fn):
-    def respond(history, fridge_items):
+    def respond(history, fridge_items, day_offset):
         if not history or history[-1]["role"] != "user":
             yield [history] + [gr.update()] * N_QUICK
             return
@@ -1515,7 +1657,8 @@ def build_app(answer_fn):
         past = history[:-1]
         history = history + [{"role": "assistant", "content": ""}]
         answer = ""
-        str_items = fridge_to_strings(fridge_items)
+        refreshed = refresh_items_countdown(fridge_items, day_offset)
+        str_items = fridge_to_strings(refreshed)
         try:
             for partial in answer_fn(question, past, str_items):
                 answer = partial
@@ -1532,36 +1675,60 @@ def build_app(answer_fn):
         suggestions = [q for q in suggestions if q not in asked]
         yield [history] + chip_updates(suggestions or pick_popular(exclude=asked))
 
-    def new_chat():
-        m_row, sel, add_u, clr_u = sync_manage_ui([], None)
-        return ["", [], [], None, render_fridge([]), m_row, sel, add_u, clr_u] + chip_updates(pick_popular())
+    def on_page_load():
+        saved = load_fridge_db(0)
+        m_row, sel, add_u, clr_u = sync_manage_ui(saved, None)
+        return (
+            [saved, None, 0, render_fridge(saved, saved_hint=bool(saved)), m_row, sel, add_u, clr_u,
+             gr.update(value="", visible=False), gr.update(visible=False)]
+            + chip_updates(pick_popular())
+        )
 
-    def toggle_expiry_mode(mode):
+    def new_chat():
+        save_fridge_db([])
+        m_row, sel, add_u, clr_u = sync_manage_ui([], None)
+        return (
+            ["", "", [], [], None, 0, render_fridge([]), m_row, sel, add_u, clr_u,
+             gr.update(value="", visible=False), gr.update(visible=False)]
+            + chip_updates(pick_popular())
+        )
+
+    def toggle_expiry_mode(mode, day_offset):
         is_manual = (mode == "手動選取效期")
-        today_str = get_tw_today().strftime("%Y-%m-%d")
+        today_str = (get_tw_today() + timedelta(days=day_offset)).strftime("%Y-%m-%d")
         return (
             gr.update(visible=is_manual),
             gr.update(visible=not is_manual, value=today_str, placeholder=f"例如：{today_str}")
         )
 
     today_init = get_tw_today().strftime("%Y-%m-%d")
+    init_saved = load_fridge_db(0)
 
     with gr.Blocks(title=BRAND) as demo:
-        fridge_state = gr.State([])
+        fridge_state = gr.State(init_saved)
         edit_idx_state = gr.State(None)
+        day_offset_state = gr.State(0)
+
         with gr.Column(elem_id="panel"):
             with gr.Row(elem_id="header"):
                 gr.HTML(f"""<div id="brand"><div class="avatar">{BOT_SVG}</div>
                             <div><div class="title">{BRAND}</div><div class="tagline">{TAGLINE}</div></div></div>""")
-                new_btn = gr.Button("＋ 重新開始", size="sm", scale=0, elem_id="newchat")
+                new_btn = gr.Button("＋ 重新開始", size="sm", scale=0, min_width=0, elem_id="newchat")
 
             with gr.Column(elem_id="fridge-box"):
-                mode_radio = gr.Radio(
-                    choices=["手動選取效期", "輸入購入日期推算"],
-                    value="手動選取效期",
-                    label="效期登錄方式",
-                    elem_id="mode-radio",
-                )
+                with gr.Row(elem_id="fridge-top-bar"):
+                    mode_radio = gr.Radio(
+                        choices=["手動選取效期", "輸入購入日期推算"],
+                        value="手動選取效期",
+                        label="效期登錄方式",
+                        elem_id="mode-radio",
+                    )
+                    with gr.Row(elem_id="sim-controls"):
+                        sim_day_btn = gr.Button("⏩ 模擬隔天", size="sm", scale=0, min_width=0, elem_id="sim-day-btn")
+                        reset_day_btn = gr.Button("↺ 回到今天", size="sm", scale=0, min_width=0, visible=False, elem_id="reset-day-btn")
+
+                sim_status_md = gr.Markdown("", visible=False, elem_id="sim-banner")
+
                 with gr.Row(elem_id="fridge-row"):
                     ing_input = gr.Textbox(label="🥬 食材名稱", placeholder="例如：青江菜、雞胸肉", scale=1, min_width=140)
                     expiry_dd = gr.Dropdown(
@@ -1580,19 +1747,19 @@ def build_app(answer_fn):
                         scale=1,
                         min_width=160
                     )
-                fridge_display = gr.Markdown(render_fridge([]), elem_id="fridge-list")
+                fridge_display = gr.Markdown(render_fridge(init_saved, saved_hint=bool(init_saved)), elem_id="fridge-list")
 
-                with gr.Column(visible=False, elem_id="manage-box") as manage_row:
+                with gr.Column(visible=bool(init_saved), elem_id="manage-box") as manage_row:
                     item_selector = gr.Dropdown(
                         label="🔧 修正或移除已登錄項目",
-                        choices=[],
-                        value=None,
+                        choices=[(f"{i + 1}. {item_display_str(x)}", i) for i, x in enumerate(init_saved)],
+                        value=(len(init_saved) - 1 if init_saved else None),
                     )
                     with gr.Row(elem_id="manage-btns"):
                         edit_item_btn = gr.Button("✏️ 修改選中項目", size="sm", scale=1, elem_id="edit-item-btn")
                         del_item_btn = gr.Button("❌ 刪除選中項目", size="sm", scale=1, elem_id="del-item-btn")
 
-                gr.Markdown("💡 **小提醒**：系統只會使用上方清單內的食材（與基礎調味料）配對，不會擅自假設你有吐司或豆腐；若家裡有雞蛋、蒜頭或白飯也記得一併加入喔！", elem_id="fridge-tip")
+                gr.Markdown("💡 **小提醒**：加入的食材會自動存檔並每日倒數；可點右上角「⏩ 模擬隔天」測試跨天倒數變化。", elem_id="fridge-tip")
 
                 with gr.Row(elem_id="fridge-actions"):
                     add_btn = gr.Button("➕ 加入清單", size="sm", scale=1)
@@ -1611,9 +1778,9 @@ def build_app(answer_fn):
             gr.Markdown(DISCLAIMER, elem_id="disclaimer")
 
         outs = [chatbot] + quick_btns
-        mode_radio.change(toggle_expiry_mode, [mode_radio], [expiry_dd, purchase_input], queue=False)
+        mode_radio.change(toggle_expiry_mode, [mode_radio, day_offset_state], [expiry_dd, purchase_input], queue=False)
 
-        add_inputs = [fridge_state, edit_idx_state, ing_input, mode_radio, expiry_dd, purchase_input]
+        add_inputs = [fridge_state, edit_idx_state, day_offset_state, ing_input, mode_radio, expiry_dd, purchase_input]
         add_outputs = [fridge_state, edit_idx_state, ing_input, fridge_display, manage_row, item_selector, add_btn, clear_btn]
 
         add_btn.click(add_or_save_fridge_item, add_inputs, add_outputs)
@@ -1621,7 +1788,7 @@ def build_app(answer_fn):
 
         edit_item_btn.click(
             start_edit_item,
-            [fridge_state, item_selector],
+            [fridge_state, item_selector, day_offset_state],
             [edit_idx_state, ing_input, mode_radio, expiry_dd, purchase_input, fridge_display, manage_row, item_selector, add_btn, clear_btn],
             queue=False
         )
@@ -1637,23 +1804,40 @@ def build_app(answer_fn):
             add_outputs,
             queue=False
         )
+        sim_day_btn.click(
+            simulate_next_day,
+            [fridge_state, edit_idx_state, day_offset_state],
+            [fridge_state, day_offset_state, fridge_display, manage_row, item_selector, add_btn, clear_btn, sim_status_md, reset_day_btn],
+            queue=False
+        )
+        reset_day_btn.click(
+            reset_simulated_day,
+            [fridge_state, edit_idx_state],
+            [fridge_state, day_offset_state, fridge_display, manage_row, item_selector, add_btn, clear_btn, sim_status_md, reset_day_btn],
+            queue=False
+        )
         rec_btn.click(
             submit_fridge,
-            [fridge_state, edit_idx_state, ing_input, mode_radio, expiry_dd, purchase_input, chatbot],
+            [fridge_state, edit_idx_state, day_offset_state, ing_input, mode_radio, expiry_dd, purchase_input, chatbot],
             add_outputs + [chatbot],
             queue=False
-        ).then(respond, [chatbot, fridge_state], outs)
+        ).then(respond, [chatbot, fridge_state, day_offset_state], outs)
 
-        msg.submit(add_user, [msg, chatbot], [msg, chatbot], queue=False).then(respond, [chatbot, fridge_state], outs)
+        msg.submit(add_user, [msg, chatbot], [msg, chatbot], queue=False).then(respond, [chatbot, fridge_state, day_offset_state], outs)
         for btn in quick_btns:
-            btn.click(add_user, [btn, chatbot], [msg, chatbot], queue=False).then(respond, [chatbot, fridge_state], outs)
+            btn.click(add_user, [btn, chatbot], [msg, chatbot], queue=False).then(respond, [chatbot, fridge_state, day_offset_state], outs)
         new_btn.click(
             new_chat,
             None,
-            [msg, chatbot, fridge_state, edit_idx_state, fridge_display, manage_row, item_selector, add_btn, clear_btn] + quick_btns,
+            [msg, ing_input, chatbot, fridge_state, edit_idx_state, day_offset_state, fridge_display, manage_row, item_selector, add_btn, clear_btn, sim_status_md, reset_day_btn] + quick_btns,
             queue=False
         )
-        demo.load(lambda: chip_updates(pick_popular()), None, quick_btns, queue=False)
+        demo.load(
+            on_page_load,
+            None,
+            [fridge_state, edit_idx_state, day_offset_state, fridge_display, manage_row, item_selector, add_btn, clear_btn, sim_status_md, reset_day_btn] + quick_btns,
+            queue=False
+        )
     return demo
 
 
